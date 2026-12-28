@@ -1,7 +1,5 @@
 name: Android
 on:
-  schedule:
-    - cron: '27 5 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,180 +32,12 @@ jobs:
           [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
-  bridge:
-    needs: check
-    if: needs.check.outputs.version != ''
-    runs-on: ubuntu-22.04
-    timeout-minutes: 55
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          repository: rustdesk/rustdesk
-          ref: ${{ needs.check.outputs.commit }}
-          submodules: recursive
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
-        with:
-          toolchain: '1.75'
-          components: rustfmt
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-        with:
-          flutter-version: '3.22.3'
-          channel: stable
-      - run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libclang-dev libgtk-3-dev nasm ninja-build
-          cargo install cargo-expand --version 1.0.95 --locked
-          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
-          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
-          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
-          (cd flutter && flutter pub get --enforce-lockfile)
-          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: bridge
-          retention-days: 1
-          if-no-files-found: error
-          path: |
-            src/bridge_generated*.rs
-            flutter/lib/generated_bridge*.dart
-
-  native:
-    needs: [check, bridge]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {abi: arm64-v8a, script: arm64, target: aarch64-linux-android, lib: aarch64-linux-android}
-          - {abi: armeabi-v7a, script: arm, target: armv7-linux-androideabi, lib: arm-linux-androideabi}
-          - {abi: x86_64, script: x64, target: x86_64-linux-android, lib: x86_64-linux-android}
-    steps:
-      - name: Espace disque pour les dépendances natives
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
-        with:
-          tool-cache: false
-          android: false
-          dotnet: true
-          haskell: true
-          large-packages: false
-          docker-images: true
-          swap-storage: false
-      - run: df -h "$GITHUB_WORKSPACE"
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          repository: rustdesk/rustdesk
-          path: upstream
-          ref: ${{ needs.check.outputs.commit }}
-          submodules: recursive
-          persist-credentials: false
-      - run: |
-          python3 prepare.py upstream "${{ needs.check.outputs.version }}"
-          sudo apt-get update -qq
-          sudo apt-get install -y clang gcc-multilib g++-multilib libclang-dev libgtk-3-dev libunwind-dev llvm-dev nasm ninja-build libasound2-dev libpulse-dev libva-dev libxdo-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgstreamer-plugins-base1.0-dev libayatana-appindicator3-dev
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: bridge
-          path: upstream
-      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779
-        id: ndk
-        with:
-          ndk-version: r28c
-          add-to-path: true
-      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
-        with:
-          vcpkgDirectory: /opt/artifacts/vcpkg
-          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
-          doNotCache: true
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
-        with:
-          toolchain: '1.75'
-          targets: ${{ matrix.target }}
-          components: rustfmt
-      - working-directory: upstream
-        env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
-          VCPKG_BINARY_SOURCES: clear
-        run: |
-          ./flutter/build_android_deps.sh ${{ matrix.abi }}
-          rm -rf "${VCPKG_ROOT:?}/buildtrees" "$VCPKG_ROOT/packages" "$VCPKG_ROOT/downloads"
-          df -h .
-          cargo install cargo-ndk --version 3.1.2 --locked
-          ./flutter/ndk_${{ matrix.script }}.sh
-          dest=../jni/${{ matrix.abi }}
-          mkdir -p "$dest"
-          cp target/${{ matrix.target }}/release/liblibrustdesk.so "$dest/librustdesk.so"
-          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.lib }}/libc++_shared.so" "$dest/"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: native-${{ matrix.abi }}
-          path: jni/
-          retention-days: 1
-          if-no-files-found: error
-
-  assemble:
-    needs: [check, native]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - name: Espace disque pour les dépendances natives
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
-        with:
-          tool-cache: false
-          android: false
-          dotnet: true
-          haskell: true
-          large-packages: false
-          docker-images: true
-          swap-storage: false
-      - run: df -h "$GITHUB_WORKSPACE"
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          repository: rustdesk/rustdesk
-          path: upstream
-          ref: ${{ needs.check.outputs.commit }}
-          submodules: recursive
-          persist-credentials: false
-      - run: python3 prepare.py upstream "${{ needs.check.outputs.version }}"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: bridge
-          path: upstream
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          pattern: native-*
-          merge-multiple: true
-          path: upstream/flutter/android/app/src/main/jniLibs
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-        with:
-          flutter-version: '3.24.5'
-          channel: stable
-      - working-directory: upstream/flutter
-        run: |
-          export JAVA_HOME="$JAVA_HOME_17_X64"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          git -C "$(dirname "$(dirname "$(command -v flutter)")")" apply "$GITHUB_WORKSPACE/upstream/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
-          flutter pub get --enforce-lockfile
-          sed -i 's/-Xmx1024M/-Xmx3g/g' android/gradle.properties
-          flutter build apk --release --target-platform android-arm64,android-arm,android-x64 --build-number "$GITHUB_RUN_NUMBER"
-          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/unsigned.apk"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: unsigned
-          path: unsigned.apk
-          retention-days: 1
-          if-no-files-found: error
-
   sign:
-    needs: [check, assemble]
+    needs: check
+    if: needs.check.outputs.commit == 'c8fcee54fa301850cbe22190e0c2dc38ba4f67bf'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -216,16 +46,18 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: unsigned
-          path: input
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18042270065/zip" > build.zip
+          echo "f100d626c036fc5bad80e8da3589fd0b49533985cce3994d43799dca3322f212  build.zip" | sha256sum -c -
+          unzip -q build.zip -d input
       - run: |
           tools=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
           echo "$(dirname "$tools")" >> "$GITHUB_PATH"
       - run: |
           aapt dump badging input/unsigned.apk > badging.txt
-          grep -F "package: name='com.asgarx.support' versionCode='$GITHUB_RUN_NUMBER' versionName='$VERSION'" badging.txt
+          grep -F "package: name='com.asgarx.support' versionCode='2' versionName='$VERSION'" badging.txt
           for abi in arm64-v8a armeabi-v7a x86_64; do
             unzip -p input/unsigned.apk "lib/$abi/librustdesk.so" > "$RUNNER_TEMP/native.so"
             grep -aFq 'support.srv1.asgarx.com' "$RUNNER_TEMP/native.so"
@@ -248,7 +80,9 @@ jobs:
           apksigner sign --ks "$ks" --ks-type PKCS12 --ks-key-alias asgarx --ks-pass env:STORE_PASSWORD --key-pass env:STORE_PASSWORD --out "$apk" aligned.apk
           unset STORE_PASSWORD
           apksigner verify --verbose --print-certs "$apk" > result
-          test "$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' result)" = "$(cat signing.sha256)"
+          head -30 result
+          actual=$(awk '/certificate SHA-256 digest:/ && !/Source Stamp/ {print tolower($NF)}' result | sort -u)
+          test "$actual" = "$(cat signing.sha256)" || { echo "::error::Certificat Android inattendu"; exit 1; }
           (cd dist && sha256sum *.apk > SHA256SUMS)
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

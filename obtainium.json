@@ -1,0 +1,12 @@
+{
+  "apps": [
+    {
+      "id": "com.asgarx.support",
+      "url": "https://github.com/lybertybox443/asgarx-support-android",
+      "author": "lybertybox443",
+      "name": "Asgarx Support",
+      "preferredApkIndex": 0,
+      "additionalSettings": "{\"includePrereleases\":false,\"apkFilterRegEx\":\"asgarx-support-[0-9.]+-universal[.]apk$\",\"versionDetection\":true}"
+    }
+  ]
+}

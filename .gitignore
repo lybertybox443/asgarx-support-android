@@ -1,0 +1,9 @@
+*.p12
+*.jks
+*.pem
+*.key
+*.keystore
+*.apk
+.env*
+__pycache__/
+upstream/

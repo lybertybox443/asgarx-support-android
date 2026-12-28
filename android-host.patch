@@ -1,0 +1,705 @@
+diff --git a/flutter/android/app/src/main/AndroidManifest.xml b/flutter/android/app/src/main/AndroidManifest.xml
+index e078818..6e8f2b3 100644
+--- a/flutter/android/app/src/main/AndroidManifest.xml
++++ b/flutter/android/app/src/main/AndroidManifest.xml
+@@ -36,12 +36,9 @@
+         <receiver
+             android:name=".BootReceiver"
+             android:enabled="true"
+-            android:exported="true">
++            android:exported="false">
+             <intent-filter android:priority="1000">
+                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+-                <!--ACTION_BOOT_COMPLETED for debug test on no root device-->
+-                <action android:name="com.carriez.flutter_hbb.DEBUG_BOOT_COMPLETED" />
+             </intent-filter>
+         </receiver>
+ 
+diff --git a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt
+index 71bbba7..2d7aac5 100644
+--- a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt
++++ b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt
+@@ -1,46 +1,42 @@
+ package com.carriez.flutter_hbb
+ 
+-import android.Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+-import android.Manifest.permission.SYSTEM_ALERT_WINDOW
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
+ import android.os.Build
+ import android.util.Log
+-import android.widget.Toast
+-import com.hjq.permissions.XXPermissions
+-import io.flutter.embedding.android.FlutterActivity
+-
+-const val DEBUG_BOOT_COMPLETED = "com.carriez.flutter_hbb.DEBUG_BOOT_COMPLETED"
+ 
+ class BootReceiver : BroadcastReceiver() {
+-    private val logTag = "tagBootReceiver"
+-
+     override fun onReceive(context: Context, intent: Intent) {
+-        Log.d(logTag, "onReceive ${intent.action}")
++        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
++            resumeHost(context)
++        }
++    }
+ 
+-        if (Intent.ACTION_BOOT_COMPLETED == intent.action || DEBUG_BOOT_COMPLETED == intent.action) {
+-            // check SharedPreferences config
+-            val prefs = context.getSharedPreferences(KEY_SHARED_PREFERENCES, FlutterActivity.MODE_PRIVATE)
+-            if (!prefs.getBoolean(KEY_START_ON_BOOT_OPT, false)) {
+-                Log.d(logTag, "KEY_START_ON_BOOT_OPT is false")
+-                return
+-            }
+-            // check pre-permission
+-            if (!XXPermissions.isGranted(context, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, SYSTEM_ALERT_WINDOW)){
+-                Log.d(logTag, "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS or SYSTEM_ALERT_WINDOW is not granted")
+-                return
+-            }
++    companion object {
++        // Start only the visible, idle host. A projection needs a separate user action.
++        fun resumeHost(context: Context): Boolean {
++            if (MainService.hostRunning) return true
++            val prefs = context.getSharedPreferences(KEY_SHARED_PREFERENCES, Context.MODE_PRIVATE)
++            if (!prefs.getBoolean(KEY_START_ON_BOOT_OPT, false) ||
++                prefs.getString(KEY_APP_DIR_CONFIG_PATH, null).isNullOrBlank()) return false
+ 
+-            val it = Intent(context, MainService::class.java).apply {
++            val service = Intent(context, MainService::class.java).apply {
+                 action = ACT_INIT_MEDIA_PROJECTION_AND_SERVICE
+                 putExtra(EXT_INIT_FROM_BOOT, true)
+             }
+-            Toast.makeText(context, "RustDesk is Open", Toast.LENGTH_LONG).show()
+-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-                context.startForegroundService(it)
+-            } else {
+-                context.startService(it)
++            return try {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                    context.startForegroundService(service)
++                } else {
++                    context.startService(service)
++                } != null
++            } catch (e: IllegalStateException) {
++                Log.w("BootReceiver", "Android refused host startup", e)
++                false
++            } catch (e: SecurityException) {
++                Log.w("BootReceiver", "Host startup not permitted", e)
++                false
+             }
+         }
+     }
+diff --git a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt
+index 276188f..45f6577 100644
+--- a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt
++++ b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainActivity.kt
+@@ -48,6 +48,14 @@ import java.io.FileOutputStream
+ class MainActivity : FlutterActivity() {
+     companion object {
+         var flutterMethodChannel: MethodChannel? = null
++        fun reportHost() {
++            if (MainService.hostRunning) {
++                flutterMethodChannel?.invokeMethod(
++                    "on_state_changed", mapOf("name" to "host", "value" to "true")
++                )
++            }
++        }
++
+         private var _rdClipboardManager: RdClipboardManager? = null
+         val rdClipboardManager: RdClipboardManager?
+             get() = _rdClipboardManager;
+@@ -56,6 +64,21 @@ class MainActivity : FlutterActivity() {
+     private val channelTag = "mChannel"
+     private val logTag = "mMainActivity"
+     private var mainService: MainService? = null
++    private var bound = false
++
++    private fun bindHost() {
++        if (!bound) {
++            bound = bindService(Intent(this, MainService::class.java),
++                serviceConnection, Context.BIND_AUTO_CREATE)
++        }
++    }
++
++    private fun unbindHost() {
++        if (bound) unbindService(serviceConnection)
++        bound = false
++        mainService = null
++    }
++
+     private sealed class PendingPicker {
+         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
+         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
+@@ -81,11 +104,6 @@ class MainActivity : FlutterActivity() {
+ 
+     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+         super.configureFlutterEngine(flutterEngine)
+-        if (MainService.isReady) {
+-            Intent(activity, MainService::class.java).also {
+-                bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+-            }
+-        }
+         flutterMethodChannel = MethodChannel(
+             flutterEngine.dartExecutor.binaryMessenger,
+             channelTag
+@@ -266,9 +284,7 @@ class MainActivity : FlutterActivity() {
+         if (isFinishing) {
+             FFI.closeAllSessions()
+         }
+-        mainService?.let {
+-            unbindService(serviceConnection)
+-        }
++        unbindHost()
+         super.onDestroy()
+     }
+ 
+@@ -277,6 +293,8 @@ class MainActivity : FlutterActivity() {
+             Log.d(logTag, "onServiceConnected")
+             val binder = service as MainService.LocalBinder
+             mainService = binder.getService()
++            reportHost()
++            mainService?.checkMediaPermission()
+         }
+ 
+         override fun onServiceDisconnected(name: ComponentName?) {
+@@ -291,9 +309,7 @@ class MainActivity : FlutterActivity() {
+             // make sure result will be invoked, otherwise flutter will await forever
+             when (call.method) {
+                 "init_service" -> {
+-                    Intent(activity, MainService::class.java).also {
+-                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
+-                    }
++                    bindHost()
+                     if (MainService.isReady) {
+                         result.success(false)
+                         return@setMethodCallHandler
+@@ -310,12 +326,10 @@ class MainActivity : FlutterActivity() {
+                 }
+                 "stop_service" -> {
+                     Log.d(logTag, "Stop service")
+-                    mainService?.let {
+-                        it.destroy()
+-                        result.success(true)
+-                    } ?: let {
+-                        result.success(false)
+-                    }
++                    mainService?.destroy()
++                    unbindHost()
++                    stopService(Intent(this, MainService::class.java))
++                    result.success(true)
+                 }
+                 "check_permission" -> {
+                     if (call.arguments is String) {
+@@ -348,6 +362,7 @@ class MainActivity : FlutterActivity() {
+                     }
+                 }
+                 "check_service" -> {
++                    reportHost()
+                     Companion.flutterMethodChannel?.invokeMethod(
+                         "on_state_changed",
+                         mapOf("name" to "input", "value" to InputService.isOpen.toString())
+@@ -413,6 +428,7 @@ class MainActivity : FlutterActivity() {
+                         val edit = prefs.edit()
+                         edit.putString(KEY_APP_DIR_CONFIG_PATH, call.arguments as String)
+                         edit.apply()
++                        if (BootReceiver.resumeHost(this)) bindHost()
+                         result.success(true)
+                     } else {
+                         result.success(false)
+@@ -1025,7 +1041,8 @@ class MainActivity : FlutterActivity() {
+     override fun onStop() {
+         super.onStop()
+         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
+-        if (!disableFloatingWindow && MainService.isReady) {
++        if (!disableFloatingWindow && MainService.isReady &&
++            (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(this))) {
+             startService(Intent(this, FloatingWindowService::class.java))
+         }
+     }
+diff --git a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainService.kt b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainService.kt
+index 0125b01..3c4832d 100644
+--- a/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainService.kt
++++ b/flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb/MainService.kt
+@@ -47,7 +47,7 @@ import java.nio.ByteBuffer
+ import kotlin.math.max
+ import kotlin.math.min
+ 
+-const val DEFAULT_NOTIFY_TITLE = "RustDesk"
++const val DEFAULT_NOTIFY_TITLE = "Asgarx Support"
+ const val DEFAULT_NOTIFY_TEXT = "Service is running"
+ const val DEFAULT_NOTIFY_ID = 1
+ const val NOTIFY_ID_OFFSET = 100
+@@ -190,6 +190,8 @@ class MainService : Service() {
+     private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
+ 
+     companion object {
++        var hostRunning = false
++            private set
+         private var _isReady = false // media permission ready status
+         private var _isStart = false // screen capture start status
+         private var _isAudioStart = false // audio capture start status
+@@ -262,6 +264,7 @@ class MainService : Service() {
+     override fun onDestroy() {
+         checkMediaPermission()
+         stopService(Intent(this, FloatingWindowService::class.java))
++        hostRunning = false
+         super.onDestroy()
+     }
+ 
+@@ -349,8 +352,14 @@ class MainService : Service() {
+         super.onStartCommand(intent, flags, startId)
+         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
+             if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
+-                FFI.startService()
++                if (!hostRunning) {
++                    FFI.startService()
++                    hostRunning = true
++                    MainActivity.reportHost()
++                }
++                return START_NOT_STICKY
+             }
++            hostRunning = true
+             Log.d(logTag, "service starting: ${startId}:${Thread.currentThread()}")
+             val mediaProjectionManager =
+                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+@@ -465,17 +474,23 @@ class MainService : Service() {
+                 cancelMediaProjectionRecovery()
+                 _isReady = false
+                 checkMediaPermission()
++                MainActivity.flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
+             }
+             return
+         }
+-        val projection =
++        val projection = try {
+             mediaProjectionManager.getMediaProjection(Activity.RESULT_OK, resultIntent)
++        } catch (error: SecurityException) {
++            Log.w(logTag, "Projection consent no longer valid", error)
++            null
++        }
+         if (projection == null) {
+             if (!hadProjection) {
+                 cancelMediaProjectionRecovery()
+                 _isReady = false
+                 setMediaProjectionForegroundService(false)
+                 checkMediaPermission()
++                MainActivity.flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
+             }
+             return
+         }
+@@ -672,6 +687,7 @@ class MainService : Service() {
+ 
+     fun destroy() {
+         Log.d(logTag, "destroy service")
++        hostRunning = false
+         _isReady = false
+         _isAudioStart = false
+ 
+diff --git a/flutter/lib/mobile/pages/server_page.dart b/flutter/lib/mobile/pages/server_page.dart
+index ddc1445..162a693 100644
+--- a/flutter/lib/mobile/pages/server_page.dart
++++ b/flutter/lib/mobile/pages/server_page.dart
+@@ -400,7 +400,7 @@ class ScamWarningDialogState extends State<ScamWarningDialog> {
+                             ? null
+                             : () {
+                                 Navigator.of(context).pop();
+-                                _serverModel.toggleService();
++                                _serverModel.toggleScreen();
+                                 if (show_warning) {
+                                   bind.mainSetLocalOption(
+                                       key: "show-scam-warning", value: "N");
+@@ -629,7 +629,7 @@ class _PermissionCheckerState extends State<PermissionChecker> {
+     return PaddingCard(
+         title: translate("Permissions"),
+         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+-          serverModel.mediaOk && !hideStopService
++          serverModel.isStart && !hideStopService
+               ? ElevatedButton.icon(
+                       style: ButtonStyle(
+                           backgroundColor:
+@@ -647,7 +647,7 @@ class _PermissionCheckerState extends State<PermissionChecker> {
+                         gFFI.userModel.userName.value.isEmpty &&
+                         bind.mainGetLocalOption(key: "show-scam-warning") != "N"
+                     ? () => showScamWarning(context, serverModel)
+-                    : serverModel.toggleService),
++                    : serverModel.toggleScreen),
+           PermissionRow(
+             translate("Input Control"),
+             serverModel.inputOk,
+@@ -672,6 +672,23 @@ class _PermissionCheckerState extends State<PermissionChecker> {
+               enabled: !permissionChangeLocked,
+               onTap: _selectFolder,
+             ),
++          if (isAndroid && !bind.isDisableSettings())
++            ListTile(
++              dense: true,
++              leading: const Icon(Icons.folder_outlined),
++              title: Text(translate('android-logs-folder-tip')),
++              enabled: !permissionChangeLocked,
++              onTap: () async {
++                try {
++                  if (await AndroidDocuments.requireLogFolder()) {
++                    showToast(translate('OK'));
++                  }
++                } catch (e) {
++                  // requireLogFolder already displays the Android error.
++                  debugPrint('Log folder unavailable: $e');
++                }
++              },
++            ),
+           hasAudioPermission
+               ? PermissionRow(translate("Audio Capture"), serverModel.audioOk,
+                   serverModel.toggleAudio,
+@@ -945,6 +962,9 @@ class ClientInfo extends StatelessWidget {
+ }
+ 
+ void androidChannelInit() {
++  gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt).then((value) {
++    gFFI.serverModel.startOnBoot.value = value;
++  });
+   gFFI.setMethodCallHandler((method, arguments) {
+     debugPrint("flutter got android msg,$method,$arguments");
+     try {
+@@ -972,7 +992,7 @@ void androidChannelInit() {
+           }
+         case "on_media_projection_canceled":
+           {
+-            gFFI.serverModel.stopService();
++            gFFI.serverModel.finishScreenRequest(false);
+             break;
+           }
+         case "msgbox":
+diff --git a/flutter/lib/mobile/pages/settings_page.dart b/flutter/lib/mobile/pages/settings_page.dart
+index 7fb7810..f48db38 100644
+--- a/flutter/lib/mobile/pages/settings_page.dart
++++ b/flutter/lib/mobile/pages/settings_page.dart
+@@ -72,7 +72,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+   final _hasIgnoreBattery =
+       false; //androidVersion >= 26; // remove because not work on every device
+   var _ignoreBatteryOpt = false;
+-  var _enableStartOnBoot = false;
++  void _refreshBootOption() {
++    if (mounted) setState(() {});
++  }
+   var _checkUpdateOnStartup = false;
+   var _showTerminalExtraKeys = false;
+   var _floatingWindowDisabled = false;
+@@ -161,6 +163,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+   void initState() {
+     super.initState();
+     WidgetsBinding.instance.addObserver(this);
++    gFFI.serverModel.startOnBoot.addListener(_refreshBootOption);
+ 
+     WidgetsBinding.instance.addPostFrameCallback((_) async {
+       var update = false;
+@@ -171,25 +174,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+         }
+       }
+ 
+-      if (await checkAndUpdateStartOnBoot()) {
+-        update = true;
+-      }
+-
+-      // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
+-      var enableStartOnBoot =
+-          await gFFI.invokeMethod(AndroidChannel.kGetStartOnBootOpt);
+-      if (enableStartOnBoot) {
+-        if (!await canStartOnBoot()) {
+-          enableStartOnBoot = false;
+-          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
+-        }
+-      }
+-
+-      if (enableStartOnBoot != _enableStartOnBoot) {
+-        update = true;
+-        _enableStartOnBoot = enableStartOnBoot;
+-      }
+-
+       var checkUpdateOnStartup =
+           mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate);
+       if (checkUpdateOnStartup != _checkUpdateOnStartup) {
+@@ -246,6 +230,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+ 
+   @override
+   void dispose() {
++    gFFI.serverModel.startOnBoot.removeListener(_refreshBootOption);
+     WidgetsBinding.instance.removeObserver(this);
+     super.dispose();
+   }
+@@ -255,8 +240,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+     if (state == AppLifecycleState.resumed) {
+       () async {
+         final ibs = await checkAndUpdateIgnoreBatteryStatus();
+-        final sob = await checkAndUpdateStartOnBoot();
+-        if (ibs || sob) {
++        if (ibs && mounted) {
+           setState(() {});
+         }
+       }();
+@@ -274,18 +258,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+     }
+   }
+ 
+-  Future<bool> checkAndUpdateStartOnBoot() async {
+-    if (!await canStartOnBoot() && _enableStartOnBoot) {
+-      _enableStartOnBoot = false;
+-      debugPrint(
+-          "checkAndUpdateStartOnBoot and set _enableStartOnBoot -> false");
+-      gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);
+-      return true;
+-    } else {
+-      return false;
+-    }
+-  }
+-
+   @override
+   Widget build(BuildContext context) {
+     Provider.of<FfiModel>(context);
+@@ -615,36 +587,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+               }));
+     }
+     enhancementsTiles.add(SettingsTile.switchTile(
+-        initialValue: _enableStartOnBoot,
+-        title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+-          Text(translate('Start on boot')),
+-          Text(
+-              '* ${translate('Start the screen sharing service on boot, requires special permissions')}',
+-              style: Theme.of(context).textTheme.bodySmall),
+-        ]),
+-        onToggle: (toValue) async {
+-          if (toValue) {
+-            // 1. request kIgnoreBatteryOptimizations
+-            if (!await AndroidPermissionManager.check(
+-                kRequestIgnoreBatteryOptimizations)) {
+-              if (!await AndroidPermissionManager.request(
+-                  kRequestIgnoreBatteryOptimizations)) {
+-                return;
+-              }
+-            }
+-
+-            // 2. request kSystemAlertWindow
+-            if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
+-              if (!await AndroidPermissionManager.request(kSystemAlertWindow)) {
+-                return;
+-              }
+-            }
+-
+-            // (Optional) 3. request input permission
+-          }
+-          setState(() => _enableStartOnBoot = toValue);
+-
+-          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, toValue);
++        initialValue: gFFI.serverModel.startOnBoot.value,
++        title: Text(translate('Start on boot')),
++        onToggle: (enabled) async {
++          if (enabled) await gFFI.serverModel.offerNotifications();
++          await gFFI.serverModel.setStartOnBoot(enabled);
+         }));
+ 
+     if (!bind.isCustomClient()) {
+@@ -1109,17 +1056,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+     return settings;
+   }
+ 
+-  Future<bool> canStartOnBoot() async {
+-    // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
+-    if (_hasIgnoreBattery && !_ignoreBatteryOpt) {
+-      return false;
+-    }
+-    if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {
+-      return false;
+-    }
+-    return true;
+-  }
+-
+   defaultDisplaySection() {
+     return SettingsSection(
+       title: Text(translate("Display Settings")),
+diff --git a/flutter/lib/models/server_model.dart b/flutter/lib/models/server_model.dart
+index 3e99be9..e6d4bc8 100644
+--- a/flutter/lib/models/server_model.dart
++++ b/flutter/lib/models/server_model.dart
+@@ -15,8 +15,6 @@ import '../common/formatter/id_formatter.dart';
+ import '../desktop/pages/server_page.dart' as desktop;
+ import '../desktop/widgets/tabbar_widget.dart';
+ import '../mobile/pages/server_page.dart';
+-import '../mobile/widgets/android_file_transfer_setup.dart';
+-import '../utils/android_documents.dart';
+ import 'model.dart';
+ 
+ const kLoginDialogTag = "LOGIN";
+@@ -347,6 +345,13 @@ class ServerModel with ChangeNotifier {
+     }
+   }
+ 
++  Future<void> offerNotifications() async {
++    const key = 'asgarx-notifications-offered';
++    if (androidVersion < 33 || bind.getLocalFlutterOption(k: key) == 'Y') return;
++    await checkRequestNotificationPermission();
++    await bind.setLocalFlutterOption(k: key, v: 'Y');
++  }
++
+   Future<bool> checkRequestNotificationPermission() async {
+     debugPrint("androidVersion $androidVersion");
+     if (androidVersion < 33) {
+@@ -361,18 +366,45 @@ class ServerModel with ChangeNotifier {
+     return res;
+   }
+ 
+-  Future<bool> checkFloatingWindowPermission() async {
+-    debugPrint("androidVersion $androidVersion");
+-    if (androidVersion < 23) {
+-      return false;
++  final startOnBoot = ValueNotifier(false);
++  Client? _pendingScreenClient;
++  bool _resumingScreen = false;
++
++  Future<void> setStartOnBoot(bool enabled) async {
++    if (enabled == startOnBoot.value) return;
++    if (await gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, enabled)) {
++      startOnBoot.value = enabled;
+     }
+-    if (await AndroidPermissionManager.check(kSystemAlertWindow)) {
+-      debugPrint("alert window permission already granted");
+-      return true;
++  }
++
++  void toggleScreen() async {
++    if (!_isStart || _mediaOk) {
++      toggleService();
++    } else if (!_resumingScreen) {
++      _resumingScreen = true;
++      try {
++        final requested = await gFFI.invokeMethod("init_service");
++        if (!requested && _resumingScreen) changeStatue("media", true);
++      } catch (e) {
++        debugPrint('Screen capture request failed: $e');
++        if (_resumingScreen) finishScreenRequest(false);
++      }
++    }
++  }
++
++  void finishScreenRequest(bool granted) {
++    if (!_resumingScreen) {
++      if (!granted) stopService();
++      return;
++    }
++    _resumingScreen = false;
++    final client = _pendingScreenClient;
++    _pendingScreenClient = null;
++    // Never transfer a pending approval to another connection.
++    if (client != null && _clients.contains(client) &&
++        !client.disconnected && !client.authorized) {
++      sendLoginResponse(client, granted);
+     }
+-    var res = await AndroidPermissionManager.request(kSystemAlertWindow);
+-    debugPrint("alert window permission request result: $res");
+-    return res;
+   }
+ 
+   /// Toggle the screen sharing service.
+@@ -388,7 +420,11 @@ class ServerModel with ChangeNotifier {
+             const SizedBox(width: 10),
+             Text(translate("Warning")),
+           ]),
+-          content: Text(translate("android_stop_service_tip")),
++          content: Text([
++            translate("android_stop_service_tip"),
++            if (startOnBoot.value)
++              "${translate('Start on boot')} · ${translate('Off')}",
++          ].join('\n')),
+           actions: [
+             TextButton(onPressed: close, child: Text(translate("Cancel"))),
+             TextButton(onPressed: submit, child: Text(translate("OK"))),
+@@ -401,18 +437,7 @@ class ServerModel with ChangeNotifier {
+         stopService();
+       }
+     } else {
+-      if (isAndroid) {
+-        try {
+-          await AndroidDocuments.requireLogFolder();
+-          await showAndroidFileTransferSetup(gFFI);
+-        } catch (_) {
+-          debugPrint('Folder setup failed; continuing service startup');
+-        }
+-      }
+-      await checkRequestNotificationPermission();
+-      if (bind.mainGetLocalOption(key: kOptionDisableFloatingWindow) != 'Y') {
+-        await checkFloatingWindowPermission();
+-      }
++      var enableBoot = startOnBoot.value;
+       final res = await parent.target?.dialogManager
+           .show<bool>((setState, close, context) {
+         submit() => close(true);
+@@ -423,7 +448,15 @@ class ServerModel with ChangeNotifier {
+             const SizedBox(width: 10),
+             Text(translate("Warning")),
+           ]),
+-          content: Text(translate("android_service_will_start_tip")),
++          content: Column(mainAxisSize: MainAxisSize.min, children: [
++            Text(translate("android_service_will_start_tip")),
++            if (isAndroid)
++              CheckboxListTile(
++                value: enableBoot,
++                title: Text(translate("Start on boot")),
++                onChanged: (v) => setState(() => enableBoot = v == true),
++              ),
++          ]),
+           actions: [
+             dialogButton("Cancel", onPressed: close, isOutline: true),
+             dialogButton("OK", onPressed: submit),
+@@ -433,6 +466,10 @@ class ServerModel with ChangeNotifier {
+         );
+       });
+       if (res == true) {
++        if (isAndroid) {
++          await offerNotifications();
++          await setStartOnBoot(enableBoot);
++        }
+         startService();
+       }
+     }
+@@ -455,7 +492,11 @@ class ServerModel with ChangeNotifier {
+   /// Stop the screen sharing service.
+   Future<void> stopService() async {
+     _isStart = false;
++    _mediaOk = false;
++    _resumingScreen = false;
++    _pendingScreenClient = null;
+     closeAll();
++    if (isAndroid) await setStartOnBoot(false);
+     await parent.target?.invokeMethod("stop_service");
+     await bind.mainStopService();
+     notifyListeners();
+@@ -474,8 +515,16 @@ class ServerModel with ChangeNotifier {
+   changeStatue(String name, bool value) {
+     debugPrint("changeStatue value $value");
+     switch (name) {
++      case "host":
++        if (!value || _isStart) return;
++        _isStart = true;
++        parent.target?.ffiModel.updateEventListener(parent.target!.sessionId, "");
++        updateClientState();
++        androidUpdatekeepScreenOn();
++        break;
+       case "media":
+         _mediaOk = value;
++        if (value && _resumingScreen) finishScreenRequest(true);
+         if (value && !_isStart) {
+           startService();
+         }
+@@ -685,6 +734,12 @@ class ServerModel with ChangeNotifier {
+   }
+ 
+   void sendLoginResponse(Client client, bool res) async {
++    if (isAndroid && res && !_mediaOk && client.type_() == ClientType.remote) {
++      if (!_isStart || _resumingScreen) return;
++      _pendingScreenClient = client;
++      toggleScreen();
++      return;
++    }
+     if (res) {
+       bind.cmLoginRes(connId: client.id, res: res);
+       if (!client.isFileTransfer && !client.isTerminal) {

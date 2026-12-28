@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.latest.outputs.version }}
+      release: ${{ steps.latest.outputs.release }}
       commit: ${{ steps.latest.outputs.commit }}
     steps:
       - id: latest
@@ -25,14 +26,18 @@ jobs:
           set -euo pipefail
           v=$(gh api repos/rustdesk/rustdesk/releases/latest --jq 'select(.draft==false and .prerelease==false) | .tag_name')
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          release="$v"
+          # Asgarx host fix on the already published RustDesk 1.5.5 base.
+          if [[ "$v" == 1.5.5 ]]; then release=1.5.5.1; fi
           last=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[]|select(.draft==false and .prerelease==false)][0].tag_name // ""')
-          if [[ -n "$last" ]] && dpkg --compare-versions "$last" ge "$v"; then
+          if [[ -n "$last" ]] && dpkg --compare-versions "$last" ge "$release"; then
             echo "Version $last déjà publiée"
             exit 0
           fi
           sha=$(gh api "repos/rustdesk/rustdesk/commits/$v" --jq .sha)
           [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
           echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
   bridge:
     needs: check
@@ -176,7 +181,9 @@ jobs:
           ref: ${{ needs.check.outputs.commit }}
           submodules: recursive
           persist-credentials: false
-      - run: python3 prepare.py upstream "${{ needs.check.outputs.version }}"
+      - run: |
+          python3 test_host.py upstream "${{ needs.check.outputs.version }}"
+          python3 prepare.py upstream "${{ needs.check.outputs.version }}"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: bridge
@@ -197,7 +204,7 @@ jobs:
           git -C "$(dirname "$(dirname "$(command -v flutter)")")" apply "$GITHUB_WORKSPACE/upstream/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
           flutter pub get --enforce-lockfile
           sed -i 's/-Xmx1024M/-Xmx3g/g' android/gradle.properties
-          flutter build apk --release --target-platform android-arm64,android-arm,android-x64 --build-number "$GITHUB_RUN_NUMBER"
+          flutter build apk --release --target-platform android-arm64,android-arm,android-x64 --build-name "${{ needs.check.outputs.release }}" --build-number "$GITHUB_RUN_NUMBER"
           cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/unsigned.apk"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
@@ -211,7 +218,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      VERSION: ${{ needs.check.outputs.version }}
+      VERSION: ${{ needs.check.outputs.release }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -272,7 +279,7 @@ jobs:
           name: signed
       - env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.check.outputs.version }}
+          VERSION: ${{ needs.check.outputs.release }}
           SOURCE: ${{ needs.check.outputs.commit }}
         run: |
           sha256sum -c SHA256SUMS

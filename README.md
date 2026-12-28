@@ -13,9 +13,13 @@ Client indépendant dérivé de RustDesk pour les proches utilisant **support.sr
 
 L’identifiant `com.asgarx.support` est distinct du client officiel. Les deux peuvent cohabiter. Ce profil remplace le suivi du client officiel pour Asgarx. Il ne migre pas ses données.
 
-## Première assistance
+## Démarrage automatique à partir de la révision 1.5.5.1
 
-Ouvrir Asgarx Support. Vérifier le statut en ligne, le serveur, WebSocket et l’acceptation par clic. Ne communiquer son identifiant qu’à une personne connue. Démarrer le partage uniquement pour la session souhaitée, approuver la capture Android, puis arrêter le partage dès la fin. Vérifier à nouveau après redémarrage.
+Dans **Partage d’écran**, choisir **Démarrer le service**, cocher **Lancer au démarrage** et confirmer. Le même réglage reste disponible dans les paramètres. Autoriser les notifications pour voir les demandes entrantes. Pour le contrôle tactile, choisir **Contrôle de la saisie** puis activer **Asgarx Support Input** dans l’accessibilité Android.
+
+Après redémarrage et déverrouillage, ou à la prochaine ouverture de l’application, le service activé se met en attente. Le partage d’écran reste inactif jusqu’à autorisation. Vérifier le serveur et l’identité de la personne avant d’accepter une connexion. Android peut exiger une nouvelle validation après une fin de capture, notamment après verrouillage. Refuser une capture demandée en mode attente laisse le service disponible. **Arrêter le service** coupe les connexions et désactive la relance automatique.
+
+La fenêtre flottante, le dossier des journaux et le choix d’un dossier partagé sont facultatifs. Les dossiers se règlent depuis les autorisations du partage d’écran. Si les notifications ont été refusées, les réactiver dans les paramètres Android. Les restrictions d’arrière-plan du constructeur ou un arrêt forcé peuvent empêcher le démarrage. Voir [le bilan et les vérifications](DEMARRAGE.md).
 
 ## Compilation et vérification
 
@@ -23,7 +27,7 @@ Le [workflow](.github/workflows/android.yml) vérifie chaque jour à 05 h 27 UTC
 
 Les sources et sous-modules sont extraits au commit indiqué dans chaque publication. Le fichier [prepare.py](prepare.py) adapte les valeurs par défaut de RustDesk, le nom et l’identifiant Android. Les paramètres restent modifiables. La chaîne de compilation reprend [RustDesk 1.5.5](https://github.com/rustdesk/rustdesk/blob/1.5.5/.github/workflows/flutter-build.yml) et son [pont Flutter](https://github.com/rustdesk/rustdesk/blob/1.5.5/.github/workflows/bridge.yml). Une modification incompatible des sources ou outils peut nécessiter une adaptation.
 
-Pour reconstruire la version non signée, utiliser le commit Asgarx et le commit amont indiqués dans la publication, cloner RustDesk avec ses sous-modules dans `upstream`, exécuter `python3 prepare.py upstream VERSION`, puis reproduire les étapes bridge (sources originales), native et assemble du workflow. Le numéro de compilation Android correspond au numéro d’exécution du workflow. Conserver sa progression.
+Pour reconstruire la version non signée, utiliser le commit Asgarx et le commit amont indiqués dans la publication, cloner RustDesk avec ses sous-modules dans `upstream`, exécuter `python3 test_host.py upstream VERSION` puis `python3 prepare.py upstream VERSION` et reproduire les étapes bridge (sources originales), native et assemble du workflow. Utiliser la version RustDesk pour les scripts, donc `1.5.5` pour la révision Asgarx `1.5.5.1`. Le numéro de compilation Android correspond au numéro d’exécution du workflow. Conserver sa progression.
 
 L’APK universel contient les bibliothèques ARM64, ARMv7 et x86-64. La signature se fait sur une machine GitHub Actions distincte avec une clé dédiée. Vérifier le fichier avec `apksigner verify --print-certs fichier.apk` et comparer l’empreinte SHA-256 du certificat à [signing.sha256](signing.sha256). Les modifications de la chaîne de compilation doivent être réservées à des personnes de confiance.
 

@@ -1,5 +1,7 @@
 name: Android
 on:
+  schedule:
+    - cron: '27 5 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,29 +36,42 @@ jobs:
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
   bridge:
     needs: check
-    if: needs.check.outputs.commit == 'c8fcee54fa301850cbe22190e0c2dc38ba4f67bf'
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-    strategy:
-      matrix:
-        include:
-          - {name: bridge, id: '18036911182', digest: f385fe09ff9da035b7e5b56fbb044c59fc852ea31df9a03660630d8bc8a49dfd}
-          - {name: native-x86_64, id: '18038229885', digest: a4fae67bebfec2060d336327af84dfdcbaad532280ce998f81baf49ad91505a4}
-          - {name: native-armeabi-v7a, id: '18038466346', digest: 3a774dbfaa1be298b2ef86388f41fb8450a6dcb60232393cc1883a58adb080f7}
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
     steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${{ matrix.id }}/zip" > build.zip
-          echo "${{ matrix.digest }}  build.zip" | sha256sum -c -
-          unzip -q build.zip -d recovered
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.check.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: '1.75'
+          components: rustfmt
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.22.3'
+          channel: stable
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libclang-dev libgtk-3-dev nasm ninja-build
+          cargo install cargo-expand --version 1.0.95 --locked
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid --locked
+          sed -i 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          (cd flutter && flutter pub get --enforce-lockfile)
+          flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ${{ matrix.name }}
-          path: recovered/
+          name: bridge
           retention-days: 1
           if-no-files-found: error
+          path: |
+            src/bridge_generated*.rs
+            flutter/lib/generated_bridge*.dart
+
   native:
     needs: [check, bridge]
     runs-on: ubuntu-24.04
@@ -66,8 +81,8 @@ jobs:
       matrix:
         include:
           - {abi: arm64-v8a, script: arm64, target: aarch64-linux-android, lib: aarch64-linux-android}
-
-
+          - {abi: armeabi-v7a, script: arm, target: armv7-linux-androideabi, lib: arm-linux-androideabi}
+          - {abi: x86_64, script: x64, target: x86_64-linux-android, lib: x86_64-linux-android}
     steps:
       - name: Espace disque pour les dépendances natives
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
